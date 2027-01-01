@@ -120,11 +120,11 @@ def _parse_ids(raw: str) -> list:
 # ╔═══════════════════════════════════════════════════════════════════════╗
 # ║  👇 এখানে সরাসরি আপনার তথ্য বসান (এখন আর Variables/ENV লাগবে না)        ║
 # ╚═══════════════════════════════════════════════════════════════════════╝
-BOT_TOKEN_VALUE   = "9239491313:AAHM9viJ_6GI0beHuaPQ_DoUcDZylLbr5-s"                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
-OWNER_ID_VALUE    = "6957867422"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
-API_ID_VALUE      = 37185438                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
-API_HASH_VALUE    = "76c5b58c6d2c72109d8d2e8bb39c4d7f"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
-DEV_CONTACT_VALUE = "@Talhasaif7"    # Support বাটনে দেখাবে
+BOT_TOKEN_VALUE   = "8824169261:AAFI-UfGDn_V3U0zON5159lixHKGlukXcNQ"                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
+OWNER_ID_VALUE    = "6753121703,7098499948"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
+API_ID_VALUE      = 34999046                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
+API_HASH_VALUE    = "25537eb063a111f1cddf15831f041bd5"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
+DEV_CONTACT_VALUE = "@TG_MOSTAKIM_TR"    # Support বাটনে দেখাবে
 # ─────────────────────────────────────────────────────────────────────────
 # উপরের ঘর ফাঁকা থাকলে আগের মতো ENV Variable থেকে পড়বে (fallback)।
 
@@ -260,6 +260,7 @@ DEFAULT_SETTINGS = {
     "welcome_text": "",          # empty = default welcome message
     "contact": "",               # support username (falls back to DEV_CONTACT)
     "default_limit": 0,          # shared mode: max accounts per join (0 = unlimited)
+    "default_channel_limit": 0,  # default max distinct channels per user (0 = unlimited)
     "max_user_accounts": 10,     # personal mode: max accounts a user may add (0 = unlimited)
     "notify_admins": True,       # notify admins about new requests
 }
@@ -1167,6 +1168,126 @@ def support_contact() -> str:
     return html_escape(c if c.startswith("@") else f"@{c}")
 
 
+def _contact_url() -> str:
+    """Direct Telegram link to open the admin / developer chat."""
+    c = (SETTINGS.get("contact") or DEV_CONTACT or "").strip()
+    if c:
+        if c.startswith(("http://", "https://", "tg://")):
+            return c
+        un = c.lstrip("@").split("?")[0].strip("/")
+        if un:
+            return f"https://t.me/{un}"
+    for oid in sorted(OWNER_IDS):
+        un = OWNER_NAMES.get(oid) or (get_user(oid) or {}).get("username")
+        if un:
+            return f"https://t.me/{un.lstrip('@')}"
+    if OWNER_ID:
+        return f"tg://user?id={OWNER_ID}"
+    return "https://t.me/"
+
+
+def user_channel_limit(uid: int) -> int:
+    """Max distinct channels/groups a non-admin user may use (0 = unlimited)."""
+    if is_admin_user(uid):
+        return 0
+    u = get_user(uid) or {}
+    lim = u.get("channel_limit")
+    if lim is None:
+        lim = SETTINGS.get("default_channel_limit", 0)
+    try:
+        return max(0, int(lim or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _canonical_channel_key(link: str, entity=None) -> str:
+    if entity is not None:
+        try:
+            return f"id:{get_peer_id(entity)}"
+        except Exception:
+            pass
+    clean = (link or "").strip()
+    m_c = re.search(r"t\.me/c/(\d+)", clean)
+    if m_c:
+        return f"id:-100{m_c.group(1)}"
+    if re.fullmatch(r"-?\d{6,}", clean):
+        return f"id:{int(clean)}"
+    if "t.me/+" in clean or "joinchat/" in clean:
+        raw_hash = clean.split("/+")[-1] if "/+" in clean else clean.split("joinchat/")[-1]
+        invite_hash = raw_hash.split("?")[0].strip().strip("/")
+        return f"inv:{invite_hash}"
+    username = (
+        clean.replace("https://", "")
+        .replace("http://", "")
+        .replace("t.me/", "")
+        .replace("@", "")
+        .split("?")[0]
+        .strip()
+        .split("/")[0]
+        .lower()
+    )
+    return f"u:{username}" if username else f"raw:{clean.lower()}"
+
+
+def _channel_label(link: str, entity=None) -> str:
+    if entity is not None:
+        title = getattr(entity, "title", None)
+        un = getattr(entity, "username", None)
+        if title and un:
+            return f"{title} (@{un})"
+        if title:
+            return str(title)
+        if un:
+            return f"@{un}"
+    return (link or "").strip()[:48]
+
+
+def _check_channel_access(uid: int, link: str, entity=None) -> tuple:
+    """Returns (allowed: bool, limit: int, used_count: int, labels: list[str])."""
+    if is_admin_user(uid):
+        return True, 0, 0, []
+    ch_lim = user_channel_limit(uid)
+    if ch_lim <= 0:
+        return True, 0, 0, []
+    u = get_user(uid)
+    if not u:
+        return False, ch_lim, 0, []
+    allowed = [str(x) for x in (u.get("allowed_channels") or [])]
+    names = u.setdefault("allowed_channel_names", {})
+    key = _canonical_channel_key(link, entity)
+    label = _channel_label(link, entity)
+    if key in allowed:
+        if label and key not in names:
+            names[key] = label
+            save_users()
+        return True, ch_lim, len(allowed), [names.get(k, k) for k in allowed]
+    if len(allowed) < ch_lim:
+        allowed.append(key)
+        u["allowed_channels"] = allowed
+        names[key] = label
+        save_users()
+        return True, ch_lim, len(allowed), [names.get(k, k) for k in allowed]
+    return False, ch_lim, len(allowed), [names.get(k, k) for k in allowed]
+
+
+def _channel_limit_card(ch_lim: int, used_count: int, labels: list) -> str:
+    used_txt = "\n".join(f"• {html_escape(str(x))}" for x in labels[:10]) or "• —"
+    return card(
+        "shield", "🛡️", "Channel Limit Reached", "লিমিট শেষ হয়ে গেছে",
+        f"আপনি সর্বোচ্চ <b>{ch_lim}</b>টি Telegram চ্যানেল/গ্রুপ ব্যবহার করতে পারবেন (ব্যবহৃত: <b>{used_count}/{ch_lim}</b>)।\n"
+        "আগের চ্যানেলগুলোতে বারবার জয়েন করতে পারবেন, কিন্তু নতুন চ্যানেল অ্যাড করা যাবে না।\n\n"
+        f"You have reached your limit of <b>{ch_lim}</b> channels/groups.\n"
+        "Repeat joins to your allowed channels still work.\n\n"
+        f"📌 <b>Allowed Channels</b>\n{used_txt}",
+    )
+
+
+def _channel_limit_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ib("crown", "CONTACT ADMIN / DEVELOPER", url=_contact_url(), style="primary")],
+    ])
+
+
 def _no_accounts_msg() -> str:
     uid = current_uid()
     if is_admin_user(uid):
@@ -1200,7 +1321,7 @@ def new_key_code() -> str:
 
 
 def create_key(days: int, uses: int, creator: int, note: str = "",
-               skip_approval: bool = False, limit=None) -> str:
+               skip_approval: bool = False, limit=None, channel_limit=None) -> str:
     code = new_key_code()
     KEYS[code] = {
         "created_at": now_ts(),
@@ -1210,6 +1331,7 @@ def create_key(days: int, uses: int, creator: int, note: str = "",
         "uses": 0,
         "active": True,
         "limit": limit,               # max accounts per join for this key (None = default)
+        "channel_limit": channel_limit,  # max distinct channels per user (None = default, 0 = unlimited)
         "note": note,
         "used_by": [],
     }
@@ -1418,8 +1540,20 @@ def build_welcome(uid: int, state: str) -> str:
     return out + (f"\n{ob}" if ob else "")
 
 
+def gate_kb() -> InlineKeyboardMarkup:
+    """Start screen buttons for new/pending users: colored Access Key + direct Admin/Dev link."""
+    return InlineKeyboardMarkup([
+        [ib("enter_key", "ENTER ACCESS KEY", "acc:enter", style="success")],
+        [ib("crown", "CONTACT ADMIN / DEVELOPER", url=_contact_url(), style="primary")],
+    ])
+
+
 def request_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[ib("request_access", "Request Access", "req_access", style="success")]])
+    return InlineKeyboardMarkup([
+        [ib("enter_key", "ENTER ACCESS KEY", "acc:enter", style="success")],
+        [ib("request_access", "REQUEST ACCESS", "req_access", style="primary")],
+        [ib("crown", "CONTACT ADMIN / DEVELOPER", url=_contact_url(), style="danger")],
+    ])
 
 
 def _welcome_markup(uid: int, state: str):
@@ -1427,7 +1561,7 @@ def _welcome_markup(uid: int, state: str):
         return main_kb(uid)
     if state in ("rejected", "expired"):
         return request_kb()
-    return ReplyKeyboardRemove()
+    return gate_kb()
 
 
 async def send_welcome(send_fn, uid: int, state: str):
@@ -1523,6 +1657,10 @@ def access_card(uid: int) -> str:
     if mode == "shared" and not is_admin_user(uid):
         lim = user_limit(uid)
         rows.append(("Per-join limit", str(lim) if lim else "Unlimited"))
+    if not is_admin_user(uid):
+        ch_lim = user_channel_limit(uid)
+        ch_used = len(u.get("allowed_channels") or [])
+        rows.append(("Channel limit", f"{ch_used} / {ch_lim}" if ch_lim else "Unlimited"))
     return card("shield", "🛡️", "Access", f"{mode} access", tree(rows))
 
 
@@ -1545,8 +1683,9 @@ async def show_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid = q.from_user.id
-    if not has_access_uid(uid):
-        await q.answer("⛔ Access required", show_alert=True)
+    st = access_state(uid)
+    if st == "blocked":
+        await q.answer("🚫 You are blocked.", show_alert=True)
         return
     u = get_user(uid) or {}
     if q.data == "acc:enter":
@@ -1555,9 +1694,13 @@ async def access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_send(
             q.message.reply_text,
             card("key", "🔑", "Enter Access Key", "unlock the shared pool",
+                 "আপনার Access Key টি এখন পাঠান 👇\n"
                  "Send your access key now 👇\n<i>Format</i> : <code>TMS-XXXX-XXXX-XXXX</code>\n\n"
                  "Send /cancel to abort."),
         )
+        return
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
         return
     if q.data == "acc:switch":
         if not shared_ok(u):
@@ -1613,21 +1756,36 @@ async def await_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
     else:
         cur = u.get("shared_until") if shared_ok(u) else None
         u["shared_until"] = max(now_ts(), cur or 0) + days * 86400
+    if u.get("status") != "approved":
+        u["status"] = "approved"
+        u["approved_at"] = now_ts()
+        u["approved_by"] = f"key:{code}"
+        u["expires_at"] = None
     u["shared_on"] = True
     u["mode"] = "shared"
     u["key"] = code
     if k.get("limit") is not None:
         u["limit"] = k["limit"]
+    if k.get("channel_limit") is not None:
+        u["channel_limit"] = k["channel_limit"]
+        u["allowed_channels"] = []
+        u["allowed_channel_names"] = {}
+    else:
+        u.setdefault("allowed_channels", [])
     save_users()
-    log_event(f"🔑 {u.get('name')} ({uid}) unlocked shared access", uid)
+    log_event(f"🔑 {u.get('name')} ({uid}) unlocked shared access ({code})", uid)
     try:
         await msg.delete()
     except Exception:
         pass
+    acc_lim_now = user_limit(uid)
+    ch_lim_now = user_channel_limit(uid)
     await safe_send(
         msg.chat.send_message,
         card("party", "🎉", "Shared Access Unlocked", "you can now run the shared pool",
              tree([("Plan", plan_name(uid)), ("Shared Access", shared_left(u)),
+                   ("Account limit", str(acc_lim_now) if acc_lim_now else "All"),
+                   ("Channel limit", str(ch_lim_now) if ch_lim_now else "Unlimited"),
                    ("Access", effective_mode(uid))])
              + "\nUse <b>SWITCH ACCESS</b> any time to go back to your own accounts."),
         reply_markup=main_kb(uid),
@@ -3100,14 +3258,18 @@ async def live_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         update.message.reply_text,
         card(
             "cam", "🎧", "Voice Join", "join a live voice chat",
-            "Send the username or Chat ID.\n\n"
+            "🇧🇩 <b>বাংলা নির্দেশনা:</b>\n"
+            "আপনার <b>চ্যানেল বা গ্রুপের লিংক</b> অথবা <b>Chat ID</b> দিন।\n"
+            "⚠️ <b>কোনো প্রকার সরাসরি Live / Voice Chat লিংক এখানে শেয়ার করবেন না!</b>\n\n"
+            "🇬🇧 <b>English Instructions:</b>\n"
+            "Send your <b>Channel / Group link</b> or <b>Chat ID</b>.\n"
+            "⚠️ <b>Do NOT share direct Live / Voice Chat links here!</b>\n\n"
             + bullets([
                 "<b>Public</b> : @username or https://t.me/username",
                 "<b>Private</b> : Chat ID (e.g. <code>-1001234567890</code>) or https://t.me/c/1234567890",
                 "<b>Invite link</b> : https://t.me/+xxxxxxxx",
             ])
-            + "\n\n⚠️ For private groups / channels the accounts must be members first — "
-              "use <b>JOIN CH/GRP</b> if needed.\n\nSend /cancel to abort.",
+            + "\n\n⚠️ Private চ্যানেল/গ্রুপের জন্য আগে <b>JOIN CH/GRP</b> ব্যবহার করে অ্যাকাউন্ট জয়েন করিয়ে নিন।\n\nSend /cancel to abort.",
         ),
     )
     return WAIT_LINK
@@ -3179,6 +3341,20 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_menu_button(link):
         return await menu_handler(update, ctx)
 
+    low_link = link.lower()
+    if "livestream" in low_link or "videochat" in low_link or "voicechat" in low_link:
+        await safe_send(
+            update.message.reply_text,
+            card(
+                "shield", "🛡️", "Live Link Not Allowed", "চ্যানেল লিংক বা Chat ID দিন",
+                "🇧🇩 দয়া করে সরাসরি <b>Live / Voice Chat লিংক</b> শেয়ার করবেন না।\n"
+                "শুধু আপনার <b>Channel / Group লিংক</b> অথবা <b>Chat ID</b> (যেমন <code>-1001234567890</code>) দিন।\n\n"
+                "🇬🇧 Please do <b>NOT</b> share a direct live/voice-chat link.\n"
+                "Send only the <b>Channel / Group link</b> or <b>Chat ID</b>.\n\nSend /cancel to abort.",
+            ),
+        )
+        return WAIT_LINK
+
     t0 = time.monotonic()
     ctx.user_data["live_link"] = link
     _cancel_live_prep(ctx)
@@ -3202,6 +3378,7 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     errors = []
     call = None
+    found_entity = None
     pending = set(tasks.values())
     ok_count = 0
     no_live = False
@@ -3222,6 +3399,8 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 errors.append(f"{phone}: {type(e).__name__}: {e}")
                 continue
             ok_count += 1
+            if found_entity is None:
+                found_entity = entity
             if call is None and not no_live:
                 call = await _find_call(client, entity)
                 if call is None:
@@ -3259,20 +3438,82 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return MAIN_MENU
 
+    ch_ok, ch_lim, ch_used, ch_labels = _check_channel_access(uid, link, found_entity)
+    if not ch_ok:
+        _cancel_live_prep(ctx)
+        await safe_send(
+            status_msg.edit_text,
+            _channel_limit_card(ch_lim, ch_used, ch_labels),
+            reply_markup=_channel_limit_kb(),
+        )
+        return MAIN_MENU
+
     check_secs = time.monotonic() - t0
     ctx.user_data["live_group_phones"] = eligible
     ctx.user_data["live_call"] = call
     ctx.user_data["live_check_secs"] = check_secs
 
+    extra_rows = [
+        ("Check speed", f"⚡ {_fmt_secs(check_secs)}"),
+        ("Accounts ready", str(len(eligible))),
+    ]
+    if ch_lim > 0:
+        extra_rows.append(("Channel limit", f"{ch_used} / {ch_lim}"))
+
     await safe_send(
         status_msg.edit_text,
         card("ok", "✅", "Live Found", "target checked",
-             tree([("Check speed", f"⚡ {_fmt_secs(check_secs)}"),
-                   ("Accounts ready", str(len(eligible)))])
-             + f"\nHow many accounts should join the voice chat? <b>(1-{len(eligible)})</b>\n\n"
+             tree(extra_rows)
+             + f"\nকয়টা মেম্বার লাইভে ঢুকাবে? নিচের বাটনে ক্লিক করুন অথবা সংখ্যা লিখুন <b>(1-{len(eligible)})</b> 👇\n"
+               f"Tap a button or type a number <b>(1-{len(eligible)})</b>.\n\n"
                "Send /cancel to abort."),
+        reply_markup=live_count_kb(len(eligible)),
     )
     return WAIT_COUNT
+
+
+def live_count_kb(max_n: int) -> InlineKeyboardMarkup:
+    """Quick join count selector: 5, 10, 20, 50 and ALL."""
+    return InlineKeyboardMarkup([
+        [
+            Btn("5", callback_data="livecnt:5", style="primary"),
+            Btn("10", callback_data="livecnt:10", style="primary"),
+            Btn("20", callback_data="livecnt:20", style="primary"),
+            Btn("50", callback_data="livecnt:50", style="primary"),
+        ],
+        [ib("join_live", f"ALL ({max_n})", "livecnt:all", style="success")],
+        [ib("cancel", "Cancel", "livecnt:cancel", style="danger")],
+    ])
+
+
+async def live_count_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required!", show_alert=True)
+        return MAIN_MENU
+    val = (q.data or "").split(":", 1)[-1]
+    if val == "cancel":
+        _cancel_live_prep(ctx)
+        await q.answer("Cancelled")
+        try:
+            await q.edit_message_text("❌ Cancelled.")
+        except Exception:
+            pass
+        return MAIN_MENU
+    group_phones = ctx.user_data.get("live_group_phones") or []
+    if not group_phones or not ctx.user_data.get("live_link"):
+        await q.answer("⚠️ Session expired — tap JOIN LIVE again.", show_alert=True)
+        return MAIN_MENU
+    max_n = len(group_phones)
+    n = max_n if val == "all" else min(int(val), max_n)
+    ctx.user_data["join_count"] = n
+    await q.answer(f"🚀 Joining {n} account(s)...")
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    return await _do_join(update, ctx, reply_fn=q.message.reply_text)
 
 
 async def got_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3291,7 +3532,7 @@ async def got_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             raise ValueError
     except ValueError:
         await safe_send(update.message.reply_text,
-                        f"⚠️ Send a valid number (1-{max_n}).\n\nSend /cancel to abort.")
+                        f"⚠️ Send a valid number (1-{max_n}) or tap a button above.\n\nSend /cancel to abort.")
         return WAIT_COUNT
 
     ctx.user_data["join_count"] = n
@@ -3306,7 +3547,7 @@ def _join_progress(title: str, done: int, total: int, started: float = None) -> 
     return card("bolt", "⏳", title, "please wait", tree(rows) + f"\n{bar} {pct}%")
 
 
-async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE, reply_fn=None):
     uid = update.effective_user.id
     link = ctx.user_data["live_link"]
     count = ctx.user_data["join_count"]
@@ -3316,9 +3557,10 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     call = ctx.user_data.get("live_call")
     check_secs = ctx.user_data.get("live_check_secs")
     chat_id = update.effective_chat.id
+    send_reply = reply_fn or update.effective_message.reply_text
     t0 = time.monotonic()
 
-    msg = await safe_send(update.message.reply_text, _join_progress("Joining Live VC", 0, count, t0))
+    msg = await safe_send(send_reply, _join_progress("Joining Live VC", 0, count, t0))
 
     joined: list = []
     calls_map: dict = {}
@@ -3348,9 +3590,8 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 else:
                     client, entity = await _prep_account(phone, info, link)
 
-                my_call = call
-                if my_call is None:
-                    my_call = await _find_call(client, entity)
+                # Fetch each account's own InputGroupCall so access_hash never mismatches on hand raise/mute
+                my_call = await _find_call(client, entity) or call
                 if my_call is None:
                     errors.append("No active live / voice chat found — start the live first")
                     return False
@@ -3438,7 +3679,7 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if count > len(joined) and errors:
         uniq = _fmt_errors(errors, 4)
         await safe_send(
-            update.message.reply_text,
+            send_reply,
             "⚠️ <b>Some accounts could not join</b>\n" + "\n".join(f"• {html_escape(x)}" for x in uniq),
             reply_markup=main_kb(),
         )
@@ -3476,11 +3717,30 @@ async def got_ch_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_menu_button(link):
         return await menu_handler(update, ctx)
 
-    ctx.user_data["ch_link"] = link
-    total = _limited(len(accounts_for(uid)))
+    accs_ch = accounts_for(uid)
+    total = _limited(len(accs_ch))
     if total == 0:
         await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
+
+    if not is_admin_user(uid) and user_channel_limit(uid) > 0:
+        ch_entity = None
+        first_p = next(iter(accs_ch))
+        try:
+            c0 = await asyncio.wait_for(get_client(first_p, accs_ch[first_p]["session"]), timeout=15)
+            ch_entity = await asyncio.wait_for(_resolve_and_join(c0, link), timeout=15)
+        except Exception:
+            ch_entity = None
+        ch_ok, ch_lim, ch_used, ch_labels = _check_channel_access(uid, link, ch_entity)
+        if not ch_ok:
+            await safe_send(
+                update.message.reply_text,
+                _channel_limit_card(ch_lim, ch_used, ch_labels),
+                reply_markup=_channel_limit_kb(),
+            )
+            return MAIN_MENU
+
+    ctx.user_data["ch_link"] = link
 
     await safe_send(
         update.message.reply_text,
@@ -3582,12 +3842,17 @@ def _no_live_card() -> str:
                 "You have no active live session.\nTap <b>JOIN LIVE</b> to start one.")
 
 
-def _hand_card(success: int, fail: int) -> str:
+_last_hand_errors: dict = {}
+
+
+def _hand_card(success: int, fail: int, errors: list = None) -> str:
     total = success + fail
     bar, pct = _progress_bar(success, total or 1)
-    return card("hand_raise", "✋", "Hand Raise Done", "all accounts processed",
-                tree([("Raised", f"{success} accounts"), ("Failed", f"{fail} accounts")])
-                + f"\n{bar} {pct}%")
+    body = tree([("Raised", f"{success} accounts"), ("Failed", f"{fail} accounts")]) + f"\n{bar} {pct}%"
+    if fail > 0 and errors:
+        detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 5))
+        body += f"\n\n🔎 <b>Reason</b>\n{detail}"
+    return card("hand_raise", "✋", "Hand Raise Done", "all accounts processed", body)
 
 
 def _leave_card(left: int, total: int) -> str:
@@ -3600,32 +3865,125 @@ def _leave_card(left: int, total: int) -> str:
 
 async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
     session = live_sessions.get(chat_id)
-    if not session:
+    # Include every phone currently tracked in live_state for this chat as well
+    phones = list((session or {}).get("phones") or [])
+    for p, st in list(live_state.items()):
+        if st.get("owner_chat") == chat_id and p not in phones:
+            phones.append(p)
+    if not phones:
+        _last_hand_errors.pop(chat_id, None)
         return None, 0, 0
-    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+    if session is None:
+        session = {"phones": phones, "calls": {}, "link": ""}
 
-    async def one(phone):
-        info = accs.get(phone)
-        call = (live_state.get(phone) or {}).get("call") or session["calls"].get(phone)
-        if not info or not call:
-            return False
-        async with sem:
+    sem = asyncio.Semaphore(5)
+    errors = []
+
+    async def _get_live_client(phone, info):
+        st = live_state.get(phone) or {}
+        c = st.get("client")
+        if c is not None:
             try:
-                client = await get_client(phone, info["session"])
-                await client(EditGroupCallParticipantRequest(
-                    call=call, participant=InputPeerSelf(), muted=True, raise_hand=True,
-                ))
-                return True
+                if c.is_connected():
+                    return c
+            except Exception:
+                pass
+        return await get_client(phone, info["session"])
+
+    async def _refresh_call(client, phone, st, sess):
+        vchat = st.get("chat_id")
+        ent = None
+        if vchat is not None:
+            try:
+                ent = await _entity_by_id(client, vchat)
+            except Exception:
+                ent = None
+        if ent is None and sess.get("link"):
+            try:
+                ent = await _resolve_and_join(client, sess["link"])
+            except Exception:
+                ent = None
+        if ent is None:
+            return None
+        fresh = await _find_call(client, ent)
+        if fresh is not None:
+            if st is not None:
+                st["call"] = fresh
+            sess.setdefault("calls", {})[phone] = fresh
+        return fresh
+
+    async def one(idx: int, phone: str):
+        info = accs.get(phone)
+        if not info:
+            errors.append(f"{phone}: account missing")
+            return False
+        st = live_state.get(phone) or {}
+        call = st.get("call") or (session.get("calls") or {}).get(phone)
+        async with sem:
+            # Small stagger prevents Telegram from rate-dropping simultaneous raise-hand calls
+            if idx > 0:
+                await asyncio.sleep(min(0.12 * (idx % 5), 0.5))
+            client = None
+            try:
+                client = await _get_live_client(phone, info)
+                if call is None:
+                    call = await _refresh_call(client, phone, st, session)
+                if call is None:
+                    errors.append(f"{phone}: no active call")
+                    return False
+
+                async def _send_raise(active_call, peer):
+                    return await client(EditGroupCallParticipantRequest(
+                        call=active_call, participant=peer, muted=True, raise_hand=True,
+                    ))
+
+                try:
+                    await _send_raise(call, InputPeerSelf())
+                    return True
+                except FloodWaitError as fw:
+                    if fw.seconds <= 15:
+                        await asyncio.sleep(fw.seconds + 1)
+                        await _send_raise(call, InputPeerSelf())
+                        return True
+                    _incident("flood", phone, f"FloodWait {fw.seconds}s (hand raise)")
+                    errors.append(f"{phone}: FloodWait {fw.seconds}s")
+                    return False
+                except Exception as first_err:
+                    err_s = str(first_err).upper()
+                    logging.warning(f"[HAND_RAISE] {phone} first attempt failed: {first_err}")
+                    # Refresh this account's own InputGroupCall & peer, re-join call if needed
+                    fresh_call = await _refresh_call(client, phone, st, session) or call
+                    if any(k in err_s for k in ("JOIN_MISSING", "NOT_PARTICIPANT", "PARTICIPANT")):
+                        eng = st.get("engine")
+                        vchat = st.get("chat_id")
+                        me = st.get("me") or await _get_me(phone, client)
+                        if eng is not None and vchat is not None:
+                            try:
+                                await _engine_join(phone, eng, vchat, fresh_call, me, client)
+                                await asyncio.sleep(0.6)
+                            except Exception as re_err:
+                                logging.warning(f"[HAND_RAISE] {phone} rejoin failed: {re_err}")
+                    try:
+                        await _send_raise(fresh_call, InputPeerSelf())
+                        return True
+                    except Exception:
+                        me = st.get("me") or await _get_me(phone, client)
+                        from telethon.tl.types import InputPeerUser
+                        await _send_raise(fresh_call, InputPeerUser(me.id, me.access_hash))
+                        return True
             except FloodWaitError as e:
                 logging.warning(f"[HAND_RAISE] {phone} FloodWait {e.seconds}s")
                 _incident("flood", phone, f"FloodWait {e.seconds}s (hand raise)")
+                errors.append(f"{phone}: FloodWait {e.seconds}s")
                 return False
             except Exception as e:
                 logging.warning(f"[HAND_RAISE] {phone} failed: {e}")
+                errors.append(f"{phone}: {type(e).__name__}: {e}")
                 return False
 
-    res = await asyncio.gather(*(one(p) for p in session["phones"]))
+    res = await asyncio.gather(*(one(i, p) for i, p in enumerate(phones)))
     success = sum(1 for r in res if r)
+    _last_hand_errors[chat_id] = errors
     return session, success, len(res) - success
 
 
@@ -3674,7 +4032,8 @@ async def _raise_and_reply(send_fn, chat_id: int):
     if session is None:
         await safe_send(send_fn, _no_live_card(), reply_markup=main_kb())
         return
-    await safe_send(send_fn, _hand_card(success, fail), reply_markup=live_inline_kb())
+    errs = _last_hand_errors.get(chat_id, [])
+    await safe_send(send_fn, _hand_card(success, fail, errs), reply_markup=live_inline_kb())
 
 
 async def hand_raise_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4983,6 +5342,7 @@ def key_card(code: str) -> str:
     st = key_state(k)
     mu = k.get("max_uses", 0)
     lim = k.get("limit")
+    ch_lim = k.get("channel_limit")
     used_by = k.get("used_by", [])
     users_txt = ", ".join(user_tag(u) for u in used_by[:10]) or "—"
     if len(used_by) > 10:
@@ -4993,8 +5353,9 @@ def key_card(code: str) -> str:
         f"{KEY_STATE_ICON[st]} <b>Status</b> : {st}\n"
         f"🔓 <b>Shared access</b> : {fmt_days(k.get('days'))}\n"
         f"👥 <b>Uses</b> : {k.get('uses', 0)} / {mu if mu else '∞'}\n"
-        f"📊 <b>Account limit</b> : {'Default' if lim is None else (lim or 'Unlimited')}\n"
-        f"📝 <b>Note</b> : {html_escape(k.get('note') or '—')}\n"
+        f"📊 <b>Account limit</b> : {'Default' if lim is None else (lim or 'All')}\n"
+        f"📺 <b>Channel limit</b> : {'Default' if ch_lim is None else (ch_lim or 'Unlimited')}\n"
+        f"📝 <b>Name / Note</b> : {html_escape(k.get('note') or '—')}\n"
         f"🕒 <b>Created</b> : {fmt_ts(k.get('created_at'))}\n"
         f"👤 <b>Used by</b> : {users_txt}"
     )
@@ -5052,28 +5413,106 @@ async def _ap_key_del_yes(q, ctx, a):
 
 # ── Generate key ──────────────────────────────────────────────────────────────
 def _kg(ctx) -> dict:
-    return ctx.user_data.setdefault(
-        "kg", {"days": 30, "uses": 1, "count": 1, "skip": False, "limit": -1, "note": ""}
+    kg = ctx.user_data.setdefault(
+        "kg", {"days": 30, "uses": 1, "count": 1, "skip": False, "limit": -1, "ch_limit": 3, "note": ""}
     )
+    kg.setdefault("ch_limit", 3)
+    return kg
+
+
+def _kg_wizard_prompt(step: str, kg: dict):
+    pool_n = len(pool_accounts())
+    if step == "name":
+        text = (
+            f"{ce('key', '🔑')} <b>ACCESS KEY WIZARD (1/4)</b>\n\n"
+            "📝 <b>কার জন্য এই Access Key টা বানাবেন? (User Name)</b>\n"
+            "Write the user's name now — e.g. <code>Rahim</code>\n\n"
+            "<i>Skip করতে নিচের বাটনে চাপ দিন।</i>"
+        )
+        kb = InlineKeyboardMarkup([
+            [ib("skip", "Skip Name", "ap:kg:ws:days", style="primary")],
+            [ib("settings", "Quick Options Panel", "ap:kg:panel", style="primary")],
+            _back_row(),
+        ])
+        return text, kb
+    if step == "days":
+        text = (
+            f"{ce('key', '🔑')} <b>ACCESS KEY WIZARD (2/4)</b>\n\n"
+            f"👤 <b>User</b> : {html_escape(kg.get('note') or '—')}\n\n"
+            "⏳ <b>কয়দিনের জন্য Access Key টা ব্যবহার করতে পারবে?</b>\n"
+            "Type number of days (<code>0</code> = Lifetime), or tap below 👇"
+        )
+        kb = InlineKeyboardMarkup([
+            [Btn("1D", callback_data="ap:kg:wd:1", style="primary"),
+             Btn("7D", callback_data="ap:kg:wd:7", style="primary"),
+             Btn("30D", callback_data="ap:kg:wd:30", style="success"),
+             Btn("90D", callback_data="ap:kg:wd:90", style="primary")],
+            [Btn("♾ Lifetime (0)", callback_data="ap:kg:wd:0", style="success")],
+            _back_row("ap:kg"),
+        ])
+        return text, kb
+    if step == "limit":
+        text = (
+            f"{ce('key', '🔑')} <b>ACCESS KEY WIZARD (3/4)</b>\n\n"
+            f"👤 <b>User</b> : {html_escape(kg.get('note') or '—')}\n"
+            f"⏳ <b>Days</b> : {fmt_days(kg['days'])}\n"
+            f"📦 <b>Available Pool Accounts</b> : <b>{pool_n}</b>\n\n"
+            "📊 <b>তাকে কয়টা Account লিমিট দিবেন?</b>\n"
+            "Type how many accounts they may use (<code>0</code> = All), or tap below 👇"
+        )
+        kb = InlineKeyboardMarkup([
+            [Btn("5", callback_data="ap:kg:wl:5", style="primary"),
+             Btn("10", callback_data="ap:kg:wl:10", style="primary"),
+             Btn("20", callback_data="ap:kg:wl:20", style="primary"),
+             Btn("50", callback_data="ap:kg:wl:50", style="primary")],
+            [Btn(f"ALL ({pool_n})", callback_data="ap:kg:wl:0", style="success")],
+            _back_row("ap:kg:ws:days"),
+        ])
+        return text, kb
+    # step == "chlim"
+    lim = kg["limit"]
+    lim_txt = "Default" if lim == -1 else (f"All ({pool_n})" if lim == 0 else str(lim))
+    text = (
+        f"{ce('key', '🔑')} <b>ACCESS KEY WIZARD (4/4)</b>\n\n"
+        f"👤 <b>User</b> : {html_escape(kg.get('note') or '—')}\n"
+        f"⏳ <b>Days</b> : {fmt_days(kg['days'])}\n"
+        f"📊 <b>Account Limit</b> : {lim_txt}\n\n"
+        "📺 <b>কয়টা Telegram Channel / Group সে ব্যবহার করতে পারবে?</b>\n"
+        "<i>একই চ্যানেল বারবার দিলে সমস্যা হবে না — লিমিটের বেশি নতুন চ্যানেল দিলে আটকে দিবে।</i>\n"
+        "Type a number (<code>0</code> = Unlimited), or tap below 👇"
+    )
+    kb = InlineKeyboardMarkup([
+        [Btn("1", callback_data="ap:kg:wc:1", style="primary"),
+         Btn("2", callback_data="ap:kg:wc:2", style="primary"),
+         Btn("3", callback_data="ap:kg:wc:3", style="success"),
+         Btn("5", callback_data="ap:kg:wc:5", style="primary")],
+        [Btn("♾ Unlimited (0)", callback_data="ap:kg:wc:0", style="danger")],
+        _back_row("ap:kg:ws:limit"),
+    ])
+    return text, kb
 
 
 def kg_text(kg: dict) -> str:
     lim = kg["limit"]
+    ch_lim = kg.get("ch_limit", 3)
+    pool_n = len(pool_accounts())
     return (
         f"{ce('key', '🔑')} <b>GENERATE ACCESS KEY</b>\n\n"
+        f"👤 <b>User / Note</b> : {html_escape(kg['note'] or '—')}\n"
         f"🔓 <b>Shared access</b> : {fmt_days(kg['days'])} <i>(after redeem)</i>\n"
+        f"📊 <b>Account limit</b> : {'Default' if lim == -1 else (f'All ({pool_n})' if lim == 0 else lim)}\n"
+        f"📺 <b>Channel limit</b> : {'Default' if ch_lim == -1 else (ch_lim if ch_lim else 'Unlimited')}\n"
         f"👥 <b>Uses / key</b> : {kg['uses'] if kg['uses'] else '∞'}\n"
-        f"🔢 <b>Keys to create</b> : {kg['count']}\n"
-        f"📊 <b>Account limit</b> : {'Default' if lim == -1 else (lim if lim else 'Unlimited')}\n"
-        f"📝 <b>Note</b> : {html_escape(kg['note'] or '—')}\n\n"
+        f"🔢 <b>Keys to create</b> : {kg['count']}\n\n"
         "Pick the options, then tap <b>Generate</b> 👇"
     )
 
 
 def kg_kb(kg: dict) -> InlineKeyboardMarkup:
-    def opt_row(field, opts, labels):
+    def opt_row(field, opts, labels, prefix=None):
+        pfx = prefix or field[0]
         return [
-            Btn(("✅ " if kg[field] == v else "") + labels(v), callback_data=f"ap:kg:{field[0]}:{v}")
+            Btn(("✅ " if kg.get(field) == v else "") + labels(v), callback_data=f"ap:kg:{pfx}:{v}")
             for v in opts
         ]
 
@@ -5082,7 +5521,8 @@ def kg_kb(kg: dict) -> InlineKeyboardMarkup:
 
     days_l = lambda v: "♾" if v == 0 else f"{v}D"
     uses_l = lambda v: "♾" if v == 0 else str(v)
-    lim_l = lambda v: "Default" if v == -1 else ("♾" if v == 0 else str(v))
+    lim_l = lambda v: "Def" if v == -1 else ("All" if v == 0 else str(v))
+    ch_l = lambda v: "Def" if v == -1 else ("♾" if v == 0 else str(v))
     return InlineKeyboardMarkup([
         head("🔓 Shared access (days)"),
         opt_row("days", (1, 7, 30, 90, 0), days_l),
@@ -5091,8 +5531,11 @@ def kg_kb(kg: dict) -> InlineKeyboardMarkup:
         head("🔢 How many keys"),
         opt_row("count", (1, 5, 10, 20), str),
         head("📊 Account limit per user"),
-        opt_row("limit", (-1, 1, 3, 5, 10, 0), lim_l),
-        [ib("note", "Note", "ap:kg:n", style="primary")],
+        opt_row("limit", (-1, 5, 10, 20, 50, 0), lim_l),
+        head("📺 Channel limit per user"),
+        opt_row("ch_limit", (-1, 1, 2, 3, 5, 0), ch_l, prefix="h"),
+        [ib("note", "User Name / Note", "ap:kg:n", style="primary"),
+         ib("refresh", "Restart Wizard", "ap:kg", style="primary")],
         [ib("generate", "Generate", "ap:kg:go", style="success")],
         _back_row(),
     ])
@@ -5100,34 +5543,65 @@ def kg_kb(kg: dict) -> InlineKeyboardMarkup:
 
 async def _ap_kg_open(q, ctx, a):
     kg = _kg(ctx)
-    await _ap_edit(q, kg_text(kg), kg_kb(kg))
+    kg["note"] = ""
+    ctx.user_data["await"] = {"t": "kg_name"}
+    text, kb = _kg_wizard_prompt("name", kg)
+    await _ap_edit(q, text, kb)
 
 
 async def _ap_kg(q, ctx, a):
     kg = _kg(ctx)
     what = a[0] if a else ""
-    if what in ("d", "u", "c", "l"):
-        field = {"d": "days", "u": "uses", "c": "count", "l": "limit"}[what]
+    if what in ("d", "u", "c", "l", "h"):
+        field = {"d": "days", "u": "uses", "c": "count", "l": "limit", "h": "ch_limit"}[what]
         kg[field] = int(a[1])
     elif what == "s":
         kg["skip"] = not kg["skip"]
+    elif what == "panel":
+        ctx.user_data.pop("await", None)
+    elif what == "ws":
+        step = a[1] if len(a) > 1 else "days"
+        ctx.user_data["await"] = {"t": f"kg_{step}"}
+        text, kb = _kg_wizard_prompt(step, kg)
+        await _ap_edit(q, text, kb)
+        return
+    elif what == "wd":
+        kg["days"] = int(a[1])
+        ctx.user_data["await"] = {"t": "kg_limit"}
+        text, kb = _kg_wizard_prompt("limit", kg)
+        await _ap_edit(q, text, kb)
+        return
+    elif what == "wl":
+        kg["limit"] = int(a[1])
+        ctx.user_data["await"] = {"t": "kg_chlim"}
+        text, kb = _kg_wizard_prompt("chlim", kg)
+        await _ap_edit(q, text, kb)
+        return
+    elif what == "wc":
+        kg["ch_limit"] = int(a[1])
+        ctx.user_data.pop("await", None)
     elif what == "n":
         ctx.user_data["await"] = {"t": "knote"}
-        await q.message.reply_text("📝 Send a note for this key (e.g. who it is for)\n\nSend /cancel to abort.")
+        await q.message.reply_text("📝 Send the user's name / note for this key\n\nSend /cancel to abort.")
         return
     elif what == "go":
+        ctx.user_data.pop("await", None)
+        ch_lim_val = None if kg.get("ch_limit", -1) == -1 else kg.get("ch_limit")
+        lim_val = None if kg["limit"] == -1 else kg["limit"]
         codes = []
         for _ in range(max(1, min(kg["count"], 50))):
             codes.append(create_key(
                 kg["days"], kg["uses"], q.from_user.id, kg["note"], kg["skip"],
-                None if kg["limit"] == -1 else kg["limit"],
+                lim_val, ch_lim_val,
             ))
-        log_event(f"🔑 {len(codes)} key(s) generated by {q.from_user.id}")
+        log_event(f"🔑 {len(codes)} key(s) generated by {q.from_user.id} (note={kg['note'] or '-'}, lim={lim_val}, ch={ch_lim_val})")
         body = "\n".join(f"<code>{c}</code>" for c in codes)
         await q.message.reply_text(
             f"✅ <b>{len(codes)} KEY GENERATED</b>\n\n{body}\n\n"
+            f"👤 User : {html_escape(kg['note'] or '—')}\n"
             f"⏳ Validity : {fmt_days(kg['days'])}  •  👥 Uses : {kg['uses'] if kg['uses'] else '∞'}\n"
-            "\n"
+            f"📊 Account Limit : {'Default' if lim_val is None else (lim_val if lim_val else 'All')}\n"
+            f"📺 Channel Limit : {'Default' if ch_lim_val is None else (ch_lim_val if ch_lim_val else 'Unlimited')}\n\n"
             "<i>Tap a key to copy it.</i>",
             parse_mode="HTML",
         )
@@ -5186,6 +5660,7 @@ def user_card(uid: int, notice: str = "") -> str:
         f"📱 <b>Own accounts</b> : {len(user_accounts(uid))}\n"
         f"🔑 <b>Last key</b> : <code>{html_escape(code) if code else '—'}</code>\n"
         f"📊 <b>Account limit</b> : {lim_txt}\n"
+        f"📺 <b>Channel limit</b> : {(str(len(u.get('allowed_channels') or [])) + ' / ' + str(u['channel_limit'])) if u.get('channel_limit') else ('Default' if u.get('channel_limit') is None else 'Unlimited')}\n"
         f"🔴 <b>Live joins</b> : {stats.get('live_joins', 0)}   🟢 <b>Ch/Grp joins</b> : {stats.get('ch_joins', 0)}\n"
         f"✅ <b>Approved</b> : {fmt_ts(u.get('approved_at'))}\n"
         f"🕒 <b>First seen</b> : {fmt_ts(u.get('first_seen'))}\n"
@@ -5213,6 +5688,8 @@ def user_kb_admin(uid: int) -> InlineKeyboardMarkup:
             rows.append([ib("revoke", "Revoke Shared", f"ap:shx:{uid}", style="danger"),
                          ib("revoke", "Revoke Access", f"ap:rv:{uid}", style="danger")])
         rows.append([ib("limit", "Set Limit", f"ap:lim:{uid}", style="primary"),
+                     ib("edit", "Ch Limit", f"ap:chlim:{uid}", style="primary")])
+        rows.append([ib("refresh", "Reset Channels", f"ap:chrst:{uid}", style="danger"),
                      ib("message", "Message", f"ap:msg:{uid}", style="primary")])
         rows.append([ib("block", "Block", f"ap:bl:{uid}", style="danger")])
     rows.append([ib("delete", "Delete", f"ap:ud:{uid}", style="danger")])
@@ -5326,6 +5803,50 @@ async def _ap_limit_set(q, ctx, a):
 async def _ap_limit_custom(q, ctx, a):
     ctx.user_data["await"] = {"t": "limit", "uid": int(a[0])}
     await q.message.reply_text("📊 Send a number (0 = unlimited)\n\nSend /cancel to abort.")
+
+
+async def _ap_ch_limit_menu(q, ctx, a):
+    uid = int(a[0])
+    rows = [
+        [Btn("Default", callback_data=f"ap:chlimset:{uid}:-1"),
+         Btn("1", callback_data=f"ap:chlimset:{uid}:1"),
+         Btn("2", callback_data=f"ap:chlimset:{uid}:2"),
+         Btn("3", callback_data=f"ap:chlimset:{uid}:3"),
+         Btn("5", callback_data=f"ap:chlimset:{uid}:5"),
+         Btn("♾", callback_data=f"ap:chlimset:{uid}:0")],
+        [ib("edit", "Custom number", f"ap:chlimc:{uid}", style="primary")],
+        _back_row(f"ap:u:{uid}"),
+    ]
+    await _ap_edit(
+        q, "📺 <b>CHANNEL LIMIT</b>\n\nHow many distinct Telegram channels/groups may this user use?",
+        InlineKeyboardMarkup(rows),
+    )
+
+
+async def _ap_ch_limit_set(q, ctx, a):
+    uid, n = int(a[0]), int(a[1])
+    u = get_user(uid)
+    if not u:
+        return "⚠️ User not found"
+    u["channel_limit"] = None if n == -1 else n
+    save_users()
+    await _show_user(q, uid, "📺 Channel limit updated")
+
+
+async def _ap_ch_limit_custom(q, ctx, a):
+    ctx.user_data["await"] = {"t": "chlimit", "uid": int(a[0])}
+    await q.message.reply_text("📺 Send max channels number (0 = unlimited)\n\nSend /cancel to abort.")
+
+
+async def _ap_ch_reset(q, ctx, a):
+    uid = int(a[0])
+    u = get_user(uid)
+    if not u:
+        return "⚠️ User not found"
+    u["allowed_channels"] = []
+    u["allowed_channel_names"] = {}
+    save_users()
+    await _show_user(q, uid, "🧹 Allowed channels cleared")
 
 
 async def _ap_msg_user(q, ctx, a):
@@ -6483,6 +7004,7 @@ AP_ROUTES = {
     "users": _ap_users, "u": _ap_user,
     "ok": _ap_approve, "no": _ap_reject, "bl": _ap_block, "ub": _ap_unblock, "rv": _ap_revoke,
     "lim": _ap_limit_menu, "limset": _ap_limit_set, "limc": _ap_limit_custom,
+    "chlim": _ap_ch_limit_menu, "chlimset": _ap_ch_limit_set, "chlimc": _ap_ch_limit_custom, "chrst": _ap_ch_reset,
     "msg": _ap_msg_user, "ud": _ap_user_del, "udy": _ap_user_del_yes, "find": _ap_find,
     "set": _ap_settings, "st": _ap_setting_toggle, "setw": _ap_set_welcome, "setwr": _ap_reset_welcome,
     "setm": _ap_set_maint, "setc": _ap_set_contact,
@@ -6566,7 +7088,11 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind = aw.get("t")
     handler = USER_AWAIT.get(kind)
     if handler:
-        if not has_access_uid(user.id):
+        if kind == "key":
+            if access_state(user.id) == "blocked":
+                ctx.user_data.pop("await", None)
+                return
+        elif not has_access_uid(user.id):
             ctx.user_data.pop("await", None)
             return
         ctx.user_data.pop("await", None)
@@ -6695,6 +7221,56 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif kind == "emoji_pack":
             await _handle_emoji_pack_message(msg, ctx, user.id, explicit=True)
 
+        elif kind == "chlimit":
+            if not text.isdigit():
+                ctx.user_data["await"] = aw
+                await msg.reply_text("⚠️ Send a number only (0 = unlimited)")
+            else:
+                u = get_user(aw["uid"])
+                if u is not None:
+                    u["channel_limit"] = int(text)
+                    save_users()
+                await msg.reply_text("✅ Channel limit updated",
+                                     reply_markup=_nav_kb([ib("profile", "Profile", f"ap:u:{aw['uid']}", style="primary")]))
+
+        elif kind == "kg_name":
+            kg = _kg(ctx)
+            kg["note"] = text[:60]
+            ctx.user_data["await"] = {"t": "kg_days"}
+            wtext, wkb = _kg_wizard_prompt("days", kg)
+            await safe_send(msg.reply_text, wtext, reply_markup=wkb)
+
+        elif kind == "kg_days":
+            if not text.isdigit():
+                ctx.user_data["await"] = aw
+                await msg.reply_text("⚠️ Send days as a number only (0 = Lifetime)")
+            else:
+                kg = _kg(ctx)
+                kg["days"] = int(text)
+                ctx.user_data["await"] = {"t": "kg_limit"}
+                wtext, wkb = _kg_wizard_prompt("limit", kg)
+                await safe_send(msg.reply_text, wtext, reply_markup=wkb)
+
+        elif kind == "kg_limit":
+            if not text.isdigit():
+                ctx.user_data["await"] = aw
+                await msg.reply_text("⚠️ Send account limit as a number only (0 = All)")
+            else:
+                kg = _kg(ctx)
+                kg["limit"] = int(text)
+                ctx.user_data["await"] = {"t": "kg_chlim"}
+                wtext, wkb = _kg_wizard_prompt("chlim", kg)
+                await safe_send(msg.reply_text, wtext, reply_markup=wkb)
+
+        elif kind == "kg_chlim":
+            if not text.isdigit():
+                ctx.user_data["await"] = aw
+                await msg.reply_text("⚠️ Send channel limit as a number only (0 = Unlimited)")
+            else:
+                kg = _kg(ctx)
+                kg["ch_limit"] = int(text)
+                await safe_send(msg.reply_text, kg_text(kg), reply_markup=kg_kb(kg))
+
         elif kind == "knote":
             kg = _kg(ctx)
             kg["note"] = text[:60]
@@ -6805,7 +7381,10 @@ async def main():
             ],
             WAIT_2FA:      [MessageHandler(filters.TEXT & ~filters.COMMAND, got_2fa)],
             WAIT_LINK:     [MessageHandler(filters.TEXT & ~filters.COMMAND, got_link)],
-            WAIT_COUNT:    [MessageHandler(filters.TEXT & ~filters.COMMAND, got_count)],
+            WAIT_COUNT:    [
+                CallbackQueryHandler(live_count_cb, pattern=r"^livecnt:"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_count),
+            ],
             WAIT_CH_LINK:  [MessageHandler(filters.TEXT & ~filters.COMMAND, got_ch_link)],
             WAIT_CH_COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_ch_count)],
             WAIT_ADMIN_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_admin_id)],
@@ -6831,6 +7410,7 @@ async def main():
     app.add_handler(CallbackQueryHandler(add_qr_cb,             pattern=r"^add:qr$"))
     app.add_handler(CallbackQueryHandler(add_qr_cancel_cb,      pattern=r"^add:qrx$"))
     app.add_handler(CallbackQueryHandler(react_pick_cb,         pattern=r"^rx:"))
+    app.add_handler(CallbackQueryHandler(live_count_cb,         pattern=r"^livecnt:"))
     app.add_handler(CallbackQueryHandler(live_hand_raise_cb,    pattern=r"^live_hand_raise$"))
     app.add_handler(CallbackQueryHandler(live_leave_cb,         pattern=r"^live_leave$"))
     app.add_handler(CallbackQueryHandler(remove_cb,             pattern=r"^remove:"))
