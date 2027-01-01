@@ -1,6 +1,9 @@
 import os
 import asyncio
+import inspect
 import io
+import sqlite3
+import tempfile
 import json
 import logging
 import re
@@ -24,6 +27,7 @@ from telegram.ext import (
     CallbackQueryHandler, ContextTypes, ConversationHandler, ExtBot, TypeHandler, filters
 )
 from telethon import TelegramClient, events
+from telethon.crypto import AuthKey
 from telethon.sessions import StringSession
 from telethon.utils import get_peer_id
 from telethon.errors import (
@@ -116,11 +120,11 @@ def _parse_ids(raw: str) -> list:
 # ╔═══════════════════════════════════════════════════════════════════════╗
 # ║  👇 এখানে সরাসরি আপনার তথ্য বসান (এখন আর Variables/ENV লাগবে না)        ║
 # ╚═══════════════════════════════════════════════════════════════════════╝
-BOT_TOKEN_VALUE   = "9104788711:AAGfeSCW1nG8_28k8NE-AcXYhaFtwjnjMM4"                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
-OWNER_ID_VALUE    = "6827229313,6957867422"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
-API_ID_VALUE      = 37185438                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
-API_HASH_VALUE    = "76c5b58c6d2c72109d8d2e8bb39c4d7f"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
-DEV_CONTACT_VALUE = "@talhasaif7"    # Support বাটনে দেখাবে
+BOT_TOKEN_VALUE   = ""                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
+OWNER_ID_VALUE    = "6753121703,7098499948"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
+API_ID_VALUE      = 34999046                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
+API_HASH_VALUE    = "25537eb063a111f1cddf15831f041bd5"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
+DEV_CONTACT_VALUE = "@TG_MOSTAKIM_TR"    # Support বাটনে দেখাবে
 # ─────────────────────────────────────────────────────────────────────────
 # উপরের ঘর ফাঁকা থাকলে আগের মতো ENV Variable থেকে পড়বে (fallback)।
 
@@ -184,6 +188,7 @@ ALL_MENU_KEYWORDS = (
     "ADD ACCOUNT",
     "ALL ACCOUNT",
     "LEAVE LIVE",
+    "HAND RAISE",
     "SEND REACT",
     "DASHBOARD",
     "ACCESS KEY",
@@ -289,20 +294,111 @@ def log_event(text: str, uid: int = 0):
         logging.warning(f"[ACTIVITY] {e}")
 
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_MAX_ZIP_FILES = 500
+_MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+
+
+def _sqlite_session_to_string(raw_bytes: bytes) -> str:
+    """Convert a Telethon SQLite .session file (or text StringSession) into a StringSession string."""
+    if not raw_bytes:
+        raise ValueError("Empty session file")
+    if raw_bytes.startswith(_SQLITE_MAGIC):
+        tmp_path = None
+        conn = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".session", delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_path = tf.name
+            conn = sqlite3.connect(tmp_path)
+            row = conn.execute(
+                "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1"
+            ).fetchone()
+            if not row:
+                raise ValueError("No session row found")
+            dc_id, server_address, port, auth_key = row
+            if not dc_id or not server_address or not port or not auth_key:
+                raise ValueError("Incomplete SQLite session row")
+            key_bytes = bytes(auth_key)
+            if len(key_bytes) != 256:
+                raise ValueError("Invalid MTProto auth key length")
+            ss = StringSession()
+            ss.set_dc(int(dc_id), str(server_address), int(port))
+            ss.auth_key = AuthKey(data=key_bytes)
+            return ss.save()
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+    text = raw_bytes.decode("utf-8").strip()
+    if len(text) < 20:
+        raise ValueError("Session string too short")
+    ss = StringSession(text)
+    if ss.auth_key is None or len(ss.auth_key.key) != 256:
+        raise ValueError("Invalid StringSession")
+    return ss.save()
+
+
+def _normalize_import_phone(phone_raw) -> str:
+    """Normalize imported phone strings while preserving id<digits> placeholders."""
+    raw = str(phone_raw or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"id\d+", raw, flags=re.IGNORECASE):
+        return raw.lower()
+    phone, err = normalize_phone(raw)
+    return phone if (phone and not err) else ""
+
+
+def _phone_from_stem(stem: str) -> str:
+    """Extract a normalized phone number only when filename stem is phone-shaped."""
+    s = (stem or "").strip()
+    if not s or not re.fullmatch(r"[\s+\-()0-9\u09e6-\u09ef]+", s):
+        return ""
+    phone, err = normalize_phone(s)
+    return phone if (phone and not err) else ""
+
+
+def _extract_session_meta(meta: dict) -> tuple[str, str]:
+    """Extract (normalized_phone, display_name) from companion session metadata JSON."""
+    if not isinstance(meta, dict):
+        return "", ""
+    phone = _normalize_import_phone(meta.get("phone") or meta.get("phone_number") or "")
+    first = str(meta.get("first_name") or "").strip()
+    last = str(meta.get("last_name") or "").strip()
+    name = (
+        str(meta.get("name") or "").strip()
+        or f"{first} {last}".strip()
+        or str(meta.get("username") or "").strip()
+        or phone
+    )
+    return phone, name
+
+
 def parse_import_data(data):
     """Normalize exported accounts data to {phone: {name, session}}."""
     entries = {}
     invalid = 0
     items = []
     if isinstance(data, dict):
-        if "session" in data and "phone" in data:
-            items = [(data.get("phone"), data)]
+        if any(k in data for k in ("session", "session_string", "string_session")) and (
+            "phone" in data or "phone_number" in data
+        ):
+            items = [(data.get("phone") or data.get("phone_number"), data)]
         else:
             items = list(data.items())
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, dict) and "phone" in item:
-                items.append((item.get("phone"), item))
+            if isinstance(item, dict) and ("phone" in item or "phone_number" in item):
+                items.append((item.get("phone") or item.get("phone_number"), item))
             else:
                 invalid += 1
     else:
@@ -312,14 +408,129 @@ def parse_import_data(data):
         if not isinstance(info, dict):
             invalid += 1
             continue
-        session = str(info.get("session") or "").strip()
-        phone = str(phone_raw or info.get("phone") or "").strip().replace(" ", "")
+        session = str(
+            info.get("session") or info.get("session_string") or info.get("string_session") or ""
+        ).strip()
+        phone = _normalize_import_phone(phone_raw or info.get("phone") or info.get("phone_number"))
         if not phone or len(session) < 20:
             invalid += 1
             continue
-        name = str(info.get("name") or phone).strip()
+        name = str(info.get("name") or "").strip()
+        if not name:
+            first = str(info.get("first_name") or "").strip()
+            last = str(info.get("last_name") or "").strip()
+            name = f"{first} {last}".strip() or phone
         entries[phone] = {"name": name, "session": session}
     return entries, invalid
+
+
+async def _resolve_session_identity(
+    session_str: str, hint_phone: str = "", hint_name: str = ""
+) -> tuple[str, str]:
+    """Use hint phone/name if valid; otherwise query Telegram get_me() for the session."""
+    if hint_phone:
+        return hint_phone, (hint_name or hint_phone)
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=15):
+            raise ValueError("Session unauthorized")
+        me = await asyncio.wait_for(client.get_me(), timeout=15)
+        phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id{me.id}"
+        name = f"{me.first_name or ''} {me.last_name or ''}".strip() or hint_name or phone
+        return phone, name
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _collect_import_entries(filename: str, raw_bytes: bytes) -> tuple[dict, int]:
+    """Parse .json, .session, or .zip upload into ({phone: {name, session}}, invalid_count)."""
+    ext = os.path.splitext((filename or "").lower())[1]
+    if ext == ".json":
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+        return parse_import_data(data)
+
+    if ext == ".session":
+        sess_str = _sqlite_session_to_string(raw_bytes)
+        stem = os.path.splitext(os.path.basename(filename or ""))[0]
+        hint_phone = _phone_from_stem(stem)
+        phone, name = await _resolve_session_identity(sess_str, hint_phone, hint_phone)
+        return {phone: {"name": name, "session": sess_str}}, 0
+
+    if ext == ".zip":
+        entries = {}
+        invalid = 0
+        json_members = {}
+        session_members = []
+        total_bytes = 0
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_FILES:
+                raise ValueError("Too many files in zip archive")
+            for info in infos:
+                if info.is_dir():
+                    continue
+                norm_name = info.filename.replace("\\", "/")
+                base = os.path.basename(norm_name)
+                if not base or base.startswith(".") or "__MACOSX/" in norm_name:
+                    continue
+                if info.file_size > _MAX_ZIP_MEMBER_BYTES:
+                    invalid += 1
+                    continue
+                total_bytes += info.file_size
+                if total_bytes > _MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError("Zip uncompressed size limit exceeded")
+                m_ext = os.path.splitext(base.lower())[1]
+                stem_key = os.path.splitext(base)[0].lower()
+                if m_ext == ".json":
+                    try:
+                        with zf.open(info, "r") as mf:
+                            payload = json.loads(mf.read().decode("utf-8-sig"))
+                        json_members[stem_key] = (base, payload)
+                    except Exception:
+                        invalid += 1
+                elif m_ext == ".session":
+                    try:
+                        with zf.open(info, "r") as mf:
+                            session_members.append((base, stem_key, mf.read()))
+                    except Exception:
+                        invalid += 1
+
+        session_stems = {stem_key for _, stem_key, _ in session_members}
+        companion_meta = {}
+        for stem_key, (_, payload) in json_members.items():
+            parsed_ok = False
+            try:
+                ents, inv = parse_import_data(payload)
+                if ents:
+                    entries.update(ents)
+                    invalid += inv
+                    parsed_ok = True
+            except Exception:
+                pass
+            if not parsed_ok:
+                if stem_key in session_stems and isinstance(payload, dict):
+                    companion_meta[stem_key] = _extract_session_meta(payload)
+                else:
+                    invalid += 1
+
+        for base, stem_key, sbytes in session_members:
+            try:
+                sess_str = _sqlite_session_to_string(sbytes)
+                meta_phone, meta_name = companion_meta.get(stem_key, ("", ""))
+                stem = os.path.splitext(base)[0]
+                hint_phone = meta_phone or _phone_from_stem(stem)
+                phone, name = await _resolve_session_identity(sess_str, hint_phone, meta_name)
+                entries[phone] = {"name": name, "session": sess_str}
+            except Exception as e:
+                logging.warning(f"[IMPORT] invalid session {base}: {e}")
+                invalid += 1
+        return entries, invalid
+
+    raise ValueError("Unsupported file type — upload .json, .session, or .zip")
 
 
 
@@ -328,6 +539,7 @@ active_clients  = {}
 live_sessions   = {}
 live_handlers   = {}
 call_engines    = {}
+call_engine_clients = {}
 watchdog_tasks  = {}
 live_state      = {}
 
@@ -433,6 +645,7 @@ CUSTOM_EMOJI_IDS = {
     "cancel":         "",
     "remove":         "",
     "confirm":        "",
+    "skip":           "",
 }
 
 # Railway Variables also work: EMOJI_JOIN_LIVE, EMOJI_ADMIN_PANEL ... (override the code values)
@@ -481,7 +694,7 @@ FALLBACK_EMOJI = {
     "request_access": "📝", "send": "📤", "note": "📝", "emoji_mgr": "💎",
     "quick_key": "⚡", "user_accounts": "📱", "top_users": "🏆", "server_info": "🖥️",
     "users_csv": "🧾", "approve_all": "☑️", "free_mem": "🧹", "clear_inc": "🗑️",
-    "resend": "🔄", "cancel": "❌", "remove": "🗑️", "confirm": "✅",
+    "resend": "🔄", "cancel": "❌", "remove": "🗑️", "confirm": "✅", "skip": "⏭️",
     "bolt": "⚡", "cam": "🎥", "ok": "✅", "party": "🎉", "key": "🔑",
     "crown": "👑", "shield": "🛡️", "lock": "🔐",
 }
@@ -636,8 +849,9 @@ def admin_kb():
         [
             [kbtn("join_live", "JOIN LIVE"),    kbtn("join_ch", "JOIN CH/GRP")],
             [kbtn("add_account", "ADD ACCOUNT"), kbtn("all_account", "ALL ACCOUNT")],
-            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("send_react", "SEND REACT")],
-            [kbtn("dashboard", "DASHBOARD"),    kbtn("admin_panel", "ADMIN PANEL", style="primary")],
+            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("hand_raise", "HAND RAISE", style="success")],
+            [kbtn("send_react", "SEND REACT"),  kbtn("dashboard", "DASHBOARD")],
+            [kbtn("admin_panel", "ADMIN PANEL", style="primary")],
             [kbtn("bot_import", "BOT IMPORT"),  kbtn("bot_export", "BOT EXPORT")],
         ],
         resize_keyboard=True,
@@ -650,8 +864,9 @@ def user_kb():
         [
             [kbtn("join_live", "JOIN LIVE"),    kbtn("join_ch", "JOIN CH/GRP")],
             [kbtn("add_account", "ADD ACCOUNT"), kbtn("all_account", "ALL ACCOUNT")],
-            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("send_react", "SEND REACT")],
-            [kbtn("dashboard", "DASHBOARD"),    kbtn("access_key", "ACCESS KEY")],
+            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("hand_raise", "HAND RAISE", style="success")],
+            [kbtn("send_react", "SEND REACT"),  kbtn("dashboard", "DASHBOARD")],
+            [kbtn("access_key", "ACCESS KEY")],
         ],
         resize_keyboard=True,
     )
@@ -1004,7 +1219,7 @@ def create_key(days: int, uses: int, creator: int, note: str = "",
 
 def normalize_key(raw: str) -> str:
     t = re.sub(r"\s+", "", raw or "").upper()
-    m = re.fullmatch(r"(TMS|FS|BA)([A-Z0-9]{4})([A-Z0-9]{4})([A-Z0-9]{4})", t)   # old FS-/BA- keys still work
+    m = re.fullmatch(r"(TMS|FS|BA)([A-Z0-9]{4})([A-Z0-9]{4})([A-Z0-9]{4})", t)   # old FS- / BA- keys still work
     if m:
         t = m.group(1) + "-" + "-".join(m.groups()[1:])
     return t
@@ -1048,14 +1263,57 @@ def _disable_custom_emoji(reason: str = ""):
     PREMIUM_ENABLED = False
 
 
+def _strip_markup_emoji(markup):
+    """Return a copy of inline/reply markup without custom emoji IDs."""
+    if isinstance(markup, InlineKeyboardMarkup):
+        rows = []
+        for row in markup.inline_keyboard:
+            new_row = []
+            for b in row:
+                d = b.to_dict() if hasattr(b, "to_dict") else {}
+                style = d.get("style", "")
+                kw = {}
+                if getattr(b, "callback_data", None) is not None:
+                    kw["callback_data"] = b.callback_data
+                elif getattr(b, "url", None) is not None:
+                    kw["url"] = b.url
+                else:
+                    new_row.append(b)
+                    continue
+                new_row.append(Btn(b.text, style=style, **kw))
+            rows.append(new_row)
+        return InlineKeyboardMarkup(rows)
+    if isinstance(markup, ReplyKeyboardMarkup):
+        rows = []
+        for row in markup.keyboard:
+            new_row = []
+            for b in row:
+                if isinstance(b, KeyboardButton):
+                    d = b.to_dict() if hasattr(b, "to_dict") else {}
+                    new_row.append(SBtn(b.text, style=d.get("style", "")))
+                else:
+                    new_row.append(b)
+            rows.append(new_row)
+        return ReplyKeyboardMarkup(rows, resize_keyboard=markup.resize_keyboard)
+    return markup
+
+
 async def safe_send(send_fn, text: str, **kw):
-    """Send as HTML; on a parse error retry as plain text."""
+    """Send as HTML; on a custom-emoji error fall back to standard emoji; on a parse error retry plain."""
     try:
         return await send_fn(text, parse_mode="HTML", **kw)
-    except BadRequest as e:
-        low = str(e).lower()
-        if "parse" in low or "entit" in low:
-            return await send_fn(html_unescape(re.sub(r"<[^>]+>", "", text)), **kw)
+    except TelegramError as e:
+        if _is_emoji_error(e):
+            _disable_custom_emoji(str(e))
+            clean_text = re.sub(r"</?tg-emoji[^>]*>", "", text)
+            clean_kw = dict(kw)
+            if "reply_markup" in clean_kw and clean_kw["reply_markup"] is not None:
+                clean_kw["reply_markup"] = _strip_markup_emoji(clean_kw["reply_markup"])
+            return await send_fn(clean_text, parse_mode="HTML", **clean_kw)
+        if isinstance(e, BadRequest):
+            low = str(e).lower()
+            if "parse" in low or "entit" in low:
+                return await send_fn(html_unescape(re.sub(r"<[^>]+>", "", text)), **kw)
         raise
 
 
@@ -1649,6 +1907,8 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await show_list(update, ctx)
     if "LEAVE LIVE" in upper:
         return await leave_live_menu(update, ctx)
+    if "HAND RAISE" in upper:
+        return await hand_raise_menu(update, ctx)
     if "SEND REACT" in upper:
         return await react_start(update, ctx)
     if "DASHBOARD" in upper:
@@ -1711,7 +1971,7 @@ async def get_client(phone: str, session_str: str) -> TelegramClient:
         except Exception:
             pass
         await _drop_client(phone)
-        call_engines.pop(phone, None)
+        _drop_engine(phone)
 
     try:
         c = TelegramClient(StringSession(session_str), API_ID, API_HASH)
@@ -1919,8 +2179,8 @@ async def add_import_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_send(
         q.message.reply_text,
         card("add_import", "📥", "Import Accounts", "restore from a file",
-             "Send the exported <code>.json</code> file here 👇\n"
-             "<i>(the file you get from EXPORT)</i>\n\nSend /cancel to abort."),
+             "Send a <code>.json</code>, <code>.session</code>, or <code>.zip</code> file here 👇\n"
+             "<i>(supports exported JSON, Telethon SQLite .session, and zip bundles)</i>\n\nSend /cancel to abort."),
     )
     return WAIT_IMPORT
 
@@ -2620,7 +2880,7 @@ async def _send_export(send_doc, uid: int):
     if not accs:
         return False, 0
     data = json.dumps(accs, indent=2, ensure_ascii=False).encode("utf-8")
-    fname = f"fs-vc-joiner-accounts-{len(accs)}-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+    fname = f"tms-vc-joiner-accounts-{len(accs)}-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
     await send_doc(
         document=io.BytesIO(data), filename=fname,
         caption=f"📤 Exported {len(accs)} accounts.\n⚠️ Contains session strings — keep it private.",
@@ -2643,8 +2903,8 @@ async def import_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_send(
         update.message.reply_text,
         card("add_import", "📥", "Bot Import", "restore accounts from a file",
-             "Send the exported <code>.json</code> file here 👇\n"
-             "<i>(the file you get from BOT EXPORT)</i>\n\nSend /cancel to abort."),
+             "Send a <code>.json</code>, <code>.session</code>, or <code>.zip</code> file here 👇\n"
+             "<i>(supports exported JSON, Telethon SQLite .session, and zip bundles)</i>\n\nSend /cancel to abort."),
     )
     return WAIT_IMPORT
 
@@ -2658,24 +2918,32 @@ async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     doc = update.message.document if update.message else None
     if not doc:
-        await update.message.reply_text("⚠️ Please upload the exported .json file, or send /cancel.")
-        return WAIT_IMPORT
-
-    try:
-        tg_file = await doc.get_file()
-        buf = io.BytesIO()
-        await tg_file.download_to_memory(buf)
-        data = json.loads(buf.getvalue().decode("utf-8"))
-        entries, invalid = parse_import_data(data)
-    except Exception as e:
         await update.message.reply_text(
-            f"❌ Could not read that file ({type(e).__name__}). Upload the file made by EXPORT.",
+            "⚠️ Please upload a .json, .session, or .zip file, or send /cancel."
+        )
+        return WAIT_IMPORT
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await update.message.reply_text(
+            "⚠️ File is too large (max 20 MB).",
             reply_markup=main_kb(),
         )
         return MAIN_MENU
 
+    status_msg = await update.message.reply_text("⏳ Reading import file...")
+    try:
+        tg_file = await doc.get_file()
+        buf = io.BytesIO()
+        await tg_file.download_to_memory(buf)
+        entries, invalid = await _collect_import_entries(doc.file_name or "", buf.getvalue())
+    except Exception as e:
+        await status_msg.edit_text(
+            f"❌ Could not read that file ({type(e).__name__}: {e}). "
+            "Upload a valid .json, .session, or .zip file.",
+        )
+        return MAIN_MENU
+
     if not entries:
-        await update.message.reply_text("⚠️ No valid accounts found in this file.", reply_markup=main_kb())
+        await status_msg.edit_text(f"⚠️ No valid accounts found in this file. (Invalid: {invalid})")
         return MAIN_MENU
 
     accs = load_accounts()
@@ -2701,12 +2969,11 @@ async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log_event(f"📥 imported {added} accounts", uid)
 
     await safe_send(
-        update.message.reply_text,
+        status_msg.edit_text,
         card("add_import", "📥", "Import Done", "accounts restored",
              tree([("Added", str(added)), ("Already saved", str(skipped)),
                    ("Over limit", str(over)), ("Invalid", str(invalid)),
                    ("Your Accounts", account_count_text(uid))])),
-        reply_markup=main_kb(),
     )
     return MAIN_MENU
 
@@ -2760,6 +3027,8 @@ async def _purge_account_runtime(phone: str):
     _drop_engine(phone)
     live_state.pop(phone, None)
     live_handlers.pop(phone, None)
+    _me_cache.pop(phone, None)
+    HEALTH_CACHE.pop(phone, None)
     client = active_clients.pop(phone, None)
     if client:
         try:
@@ -3337,7 +3606,7 @@ async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
 
     async def one(phone):
         info = accs.get(phone)
-        call = session["calls"].get(phone)
+        call = (live_state.get(phone) or {}).get("call") or session["calls"].get(phone)
         if not info or not call:
             return False
         async with sem:
@@ -3347,6 +3616,10 @@ async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
                     call=call, participant=InputPeerSelf(), muted=True, raise_hand=True,
                 ))
                 return True
+            except FloodWaitError as e:
+                logging.warning(f"[HAND_RAISE] {phone} FloodWait {e.seconds}s")
+                _incident("flood", phone, f"FloodWait {e.seconds}s (hand raise)")
+                return False
             except Exception as e:
                 logging.warning(f"[HAND_RAISE] {phone} failed: {e}")
                 return False
@@ -3396,17 +3669,26 @@ async def _do_leave(chat_id: int, accs: dict) -> int:
     return sum(1 for r in res if r)
 
 
+async def _raise_and_reply(send_fn, chat_id: int):
+    session, success, fail = await _do_hand_raise(chat_id, load_accounts())
+    if session is None:
+        await safe_send(send_fn, _no_live_card(), reply_markup=main_kb())
+        return
+    await safe_send(send_fn, _hand_card(success, fail), reply_markup=live_inline_kb())
+
+
+async def hand_raise_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _raise_and_reply(update.message.reply_text, update.effective_chat.id)
+    return MAIN_MENU
+
+
 async def live_hand_raise_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not has_access_uid(q.from_user.id):
         await q.answer("⛔ Access required!", show_alert=True)
         return
     await q.answer("✋ Raising hands...")
-    session, success, fail = await _do_hand_raise(q.message.chat_id, load_accounts())
-    if session is None:
-        await safe_send(q.message.reply_text, _no_live_card(), reply_markup=main_kb())
-        return
-    await safe_send(q.message.reply_text, _hand_card(success, fail), reply_markup=main_kb())
+    await _raise_and_reply(q.message.reply_text, q.message.chat_id)
 
 
 async def _leave_and_reply(send_fn, chat_id: int, edit_markup=None):
@@ -3439,11 +3721,7 @@ async def leave_live_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_raise(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access(update):
         return
-    session, success, fail = await _do_hand_raise(update.effective_chat.id, load_accounts())
-    if session is None:
-        await safe_send(update.message.reply_text, _no_live_card(), reply_markup=main_kb())
-        return
-    await safe_send(update.message.reply_text, _hand_card(success, fail), reply_markup=main_kb())
+    await _raise_and_reply(update.message.reply_text, update.effective_chat.id)
 
 
 async def cmd_leave(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4187,7 +4465,7 @@ def _make_remute_handler(client: TelegramClient, call, me_id: int, phone: str = 
     return handler
 
 
-SILENCE_FILE = "silence.wav"
+SILENCE_FILE = dpath("silence.wav")
 
 
 def _ensure_silence() -> str:
@@ -4238,20 +4516,22 @@ def _register_stream_loop(engine: PyTgCalls, phone: str):
 
 def _drop_engine(phone: str):
     call_engines.pop(phone, None)
+    call_engine_clients.pop(phone, None)
 
 
 async def _get_engine(phone: str, client: TelegramClient) -> PyTgCalls:
     eng = call_engines.get(phone)
     if eng is not None:
-        bound = getattr(eng, "mtproto_client", None)
+        bound = call_engine_clients.get(phone) or getattr(eng, "mtproto_client", None)
         if bound is not client or not client.is_connected():
             _drop_engine(phone)
             eng = None
     if eng is None:
         eng = PyTgCalls(client, workers=2)
         call_engines[phone] = eng
+        call_engine_clients[phone] = client
         _register_stream_loop(eng, phone)
-    if not eng._is_running:
+    if not getattr(eng, "_is_running", False):
         await eng.start()
     return eng
 
@@ -4302,8 +4582,10 @@ async def _engine_join(
 
 async def _conn_state(engine: PyTgCalls, chat_id: int):
     try:
-        calls = await engine.calls
-        if chat_id not in calls:
+        calls = engine.calls
+        if inspect.isawaitable(calls):
+            calls = await calls
+        if calls is not None and chat_id not in calls:
             return False, "NOT_IN_CALL"
         return True, "OK"
     except Exception:
@@ -5152,6 +5434,202 @@ def _em_counts():
     return m_set, len(m_all), s_set, len(s_all)
 
 
+_EMOJI_PACK_LINK_RE = re.compile(
+    r"(?:https?://)?(?:t|telegram)\.me/addemoji/([A-Za-z0-9_]{3,64})"
+    r"|tg://addemoji\?set=([A-Za-z0-9_]{3,64})",
+    re.IGNORECASE,
+)
+
+
+def _extract_pack_name(text: str) -> str:
+    m = _EMOJI_PACK_LINK_RE.search(text or "")
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def _extract_custom_emoji_pairs(msg) -> list:
+    """Return ordered list of (base_unicode_emoji, custom_emoji_id) using UTF-16 entity offsets."""
+    pairs = []
+    sources = [
+        (getattr(msg, "text", None) or "", list(getattr(msg, "entities", None) or [])),
+        (getattr(msg, "caption", None) or "", list(getattr(msg, "caption_entities", None) or [])),
+    ]
+    for raw, ents in sources:
+        if not ents:
+            continue
+        u16 = raw.encode("utf-16-le") if raw else b""
+        for ent in ents:
+            cid = getattr(ent, "custom_emoji_id", None)
+            if getattr(ent, "type", "") != "custom_emoji" or not cid:
+                continue
+            base = ""
+            if u16:
+                try:
+                    start = int(getattr(ent, "offset", 0)) * 2
+                    end = start + int(getattr(ent, "length", 0)) * 2
+                    base = u16[start:end].decode("utf-16-le")
+                except Exception:
+                    base = ""
+            pairs.append((base, str(cid)))
+    return pairs
+
+
+def _has_non_emoji_text(text: str) -> bool:
+    if not text:
+        return False
+    stripped = EMOJI_RE.sub("", text)
+    stripped = re.sub(r"[\s\ufe0e\ufe0f\u200d\u2060]+", "", stripped)
+    return bool(stripped)
+
+
+def _apply_emoji_pack_pairs(pairs: list) -> tuple:
+    """2-pass replace across the ENTIRE bot:
+    1) Exact base-emoji matches -> EMOJI_MAP + matching CUSTOM_EMOJI_IDS slots.
+    2) Cycle-fill ALL remaining message emojis & button slots so every spot shows the new pack.
+    Returns (unique_count, msg_exact, msg_filled, slot_exact, slot_filled).
+    """
+    global PREMIUM_ENABLED
+    unique_ids = []
+    exact_map = {}
+    for base, cid in pairs:
+        cid = str(cid or "").strip()
+        if not cid:
+            continue
+        if cid not in unique_ids:
+            unique_ids.append(cid)
+        bk = _ekey((base or "").strip())
+        if bk and bk not in exact_map:
+            exact_map[bk] = cid
+
+    if not unique_ids:
+        return 0, 0, 0, 0, 0
+
+    all_msgs = _collect_emojis()
+    all_slots = list(CUSTOM_EMOJI_IDS.keys())
+
+    m_exact = m_fill = 0
+    for i, em in enumerate(all_msgs):
+        ek = _ekey(em)
+        if ek in exact_map:
+            EMOJI_MAP[ek] = exact_map[ek]
+            m_exact += 1
+        else:
+            EMOJI_MAP[ek] = unique_ids[i % len(unique_ids)]
+            m_fill += 1
+
+    s_exact = s_fill = 0
+    for i, sk in enumerate(all_slots):
+        fb = _ekey(FALLBACK_EMOJI.get(sk, ""))
+        if fb and fb in exact_map:
+            eid = exact_map[fb]
+            s_exact += 1
+        else:
+            eid = unique_ids[i % len(unique_ids)]
+            s_fill += 1
+        CUSTOM_EMOJI_IDS[sk] = eid
+        SLOT_OVERRIDES[sk] = eid
+
+    PREMIUM_ENABLED = True
+    save_emoji()
+    return len(unique_ids), m_exact, m_fill, s_exact, s_fill
+
+
+async def _apply_emoji_pack_from_link(bot, pack_name: str):
+    ss = await bot.get_sticker_set(pack_name)
+    pairs = []
+    for st in (getattr(ss, "stickers", None) or []):
+        cid = getattr(st, "custom_emoji_id", None)
+        if cid:
+            pairs.append((getattr(st, "emoji", "") or "", str(cid)))
+    if not pairs:
+        raise ValueError("No custom emojis found in that pack. Send a Telegram Emoji Pack link.")
+    stats = _apply_emoji_pack_pairs(pairs)
+    return (getattr(ss, "title", None) or pack_name), stats
+
+
+def _emoji_pack_prompt_text() -> str:
+    return (
+        f"{ce('emoji_mgr', '💎')} <b>ENTER YOUR EMOJI PACK</b>\n\n"
+        "Send any of these — the entire bot updates instantly:\n"
+        "1️⃣ An Emoji Pack link: <code>https://t.me/addemoji/PackName</code>\n"
+        "2️⃣ Paste multiple Premium/custom emojis in one message\n\n"
+        "<i>Tip (Owner): You can also paste a pack link or custom emojis straight in chat anytime without opening this menu!</i>\n\n"
+        "Send /cancel to abort."
+    )
+
+
+async def _handle_emoji_pack_message(msg, ctx, user_id: int, explicit: bool = False) -> bool:
+    raw = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    pack_name = _extract_pack_name(raw)
+    pairs = _extract_custom_emoji_pairs(msg)
+
+    should_apply_pairs = bool(pairs) and (
+        explicit
+        or len(pairs) >= 3
+        or (len(pairs) >= 2 and not _has_non_emoji_text(raw))
+    )
+
+    if not pack_name and not should_apply_pairs:
+        if explicit:
+            ctx.user_data["await"] = {"t": "emoji_pack"}
+            await safe_send(
+                msg.reply_text,
+                "⚠️ <b>Please send an Emoji Pack link or paste Premium emojis.</b>\n\n"
+                "Example: <code>https://t.me/addemoji/PackName</code>\n"
+                "Or send /cancel to abort.",
+            )
+            return True
+        return False
+
+    status = None
+    if pack_name:
+        try:
+            status = await safe_send(
+                msg.reply_text,
+                f"⏳ Loading emoji pack <code>{html_escape(pack_name)}</code>...",
+            )
+        except Exception:
+            status = None
+        try:
+            title, (uniq, m_exact, m_fill, s_exact, s_fill) = await _apply_emoji_pack_from_link(ctx.bot, pack_name)
+            source_label = html_escape(title)
+        except Exception as e:
+            err_txt = (
+                f"❌ <b>Could not load emoji pack</b>\n"
+                f"<code>{html_escape(str(e))}</code>\n\n"
+                "Make sure it is a valid Telegram Custom Emoji Pack link (<code>t.me/addemoji/...</code>)."
+            )
+            if status:
+                await safe_send(status.edit_text, err_txt)
+            else:
+                await safe_send(msg.reply_text, err_txt)
+            if explicit:
+                ctx.user_data["await"] = {"t": "emoji_pack"}
+            return True
+    else:
+        uniq, m_exact, m_fill, s_exact, s_fill = _apply_emoji_pack_pairs(pairs)
+        source_label = "Pasted Custom Emojis"
+
+    log_event(f"💎 emoji pack replaced ({source_label}, {uniq} emojis) by {user_id}")
+    result_text = card(
+        "ok", "✅", "Emoji Pack Replaced", source_label,
+        tree([
+            ("Pack emojis", f"{uniq} unique"),
+            ("Message emojis", f"{m_exact + m_fill} ({m_exact} exact, {m_fill} filled)"),
+            ("Button slots", f"{s_exact + s_fill} ({s_exact} exact, {s_fill} filled)"),
+            ("Premium", "ON"),
+        ]) + "\n\n🔄 Keyboard refreshed with your new emoji pack!"
+    )
+    if status:
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    await safe_send(msg.reply_text, result_text, reply_markup=main_kb(user_id))
+    return True
+
+
 def em_home_text() -> str:
     m_set, m_all, s_set, s_all = _em_counts()
     return (
@@ -5161,25 +5639,75 @@ def em_home_text() -> str:
         f"💬 <b>Message emojis set</b> : {m_set} / {m_all}\n"
         f"🔘 <b>Button slots set</b> : {s_set} / {s_all}"
         "</blockquote>\n\n"
-        "<b>How to use</b>\n"
+        "<b>Fastest way (Full Pack Replace)</b>\n"
+        "Tap <b>Replace Emoji Pack</b> — or as Owner, just paste any <code>t.me/addemoji/...</code> link or custom emojis straight into chat!\n\n"
+        "<b>Manual way</b>\n"
         "1️⃣ Open a list\n"
         "2️⃣ Tap the emoji you want to replace\n"
-        "3️⃣ Send a Premium emoji — it is saved and live instantly\n\n"
-        "💬 <b>All Emojis</b> = every normal emoji used in messages and buttons\n"
-        "🔘 <b>Button Slots</b> = a separate Premium emoji for each individual button"
+        "3️⃣ Send a Premium emoji — it is saved and live instantly"
     )
 
 
 def em_home_kb() -> InlineKeyboardMarkup:
     m_set, m_all, s_set, s_all = _em_counts()
     return InlineKeyboardMarkup([
-        [ib("emoji_mgr", f"All Emojis ({m_set}/{m_all})", "ap:eml:m:0", style="success")],
+        [ib("emoji_mgr", "Replace Emoji Pack", "ap:empk", style="success")],
+        [ib("emoji_mgr", f"All Emojis ({m_set}/{m_all})", "ap:eml:m:0", style="primary")],
         [ib("settings", f"Button Slots ({s_set}/{s_all})", "ap:eml:s:0", style="primary")],
         [ib("toggle_on" if PREMIUM_ENABLED else "toggle_off", f"Premium: {_on(PREMIUM_ENABLED)}",
             "ap:emt", style="success" if PREMIUM_ENABLED else "danger")],
         [ib("refresh", "Reset All", "ap:emr", style="danger")],
         _back_row(),
     ])
+
+
+async def _ap_em_pack(q, ctx, a):
+    ctx.user_data["await"] = {"t": "emoji_pack"}
+    await _ap_edit(q, _emoji_pack_prompt_text(), InlineKeyboardMarkup([_back_row("ap:em")]))
+
+
+async def cmd_emojipack(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    msg = update.message
+    if not msg:
+        return
+    if ctx.args:
+        pack_name = _extract_pack_name(" ".join(ctx.args))
+        if not pack_name:
+            # Allow passing raw pack short name directly: /emojipack PackName
+            candidate = ctx.args[0].strip()
+            if re.fullmatch(r"[A-Za-z0-9_]{3,64}", candidate):
+                pack_name = candidate
+        if pack_name:
+            status = await safe_send(msg.reply_text, f"⏳ Loading emoji pack <code>{html_escape(pack_name)}</code>...")
+            try:
+                title, (uniq, m_exact, m_fill, s_exact, s_fill) = await _apply_emoji_pack_from_link(ctx.bot, pack_name)
+                log_event(f"💎 emoji pack replaced ({title}, {uniq} emojis) by {update.effective_user.id}")
+                try:
+                    await status.delete()
+                except Exception:
+                    pass
+                await safe_send(
+                    msg.reply_text,
+                    card("ok", "✅", "Emoji Pack Replaced", html_escape(title),
+                         tree([
+                             ("Pack emojis", f"{uniq} unique"),
+                             ("Message emojis", f"{m_exact + m_fill} ({m_exact} exact, {m_fill} filled)"),
+                             ("Button slots", f"{s_exact + s_fill} ({s_exact} exact, {s_fill} filled)"),
+                             ("Premium", "ON"),
+                         ]) + "\n\n🔄 Keyboard refreshed with your new emoji pack!"),
+                    reply_markup=main_kb(update.effective_user.id),
+                )
+            except Exception as e:
+                await safe_send(status.edit_text, f"❌ <b>Could not load emoji pack</b>\n<code>{html_escape(str(e))}</code>")
+            return
+    # Check if command message itself has pasted custom emojis
+    if _extract_custom_emoji_pairs(msg):
+        await _handle_emoji_pack_message(msg, ctx, update.effective_user.id, explicit=True)
+        return
+    ctx.user_data["await"] = {"t": "emoji_pack"}
+    await safe_send(msg.reply_text, _emoji_pack_prompt_text())
 
 
 async def _ap_em(q, ctx, a):
@@ -5534,7 +6062,7 @@ async def _ap_users_csv(q, ctx, a):
                     fmt_ts(u.get("first_seen")), fmt_ts(u.get("last_seen"))])
     data = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
     await q.message.reply_document(
-        document=data, filename=f"fs-vc-joiner-users-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.csv",
+        document=data, filename=f"tms-vc-joiner-users-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.csv",
         caption=f"🧾 {len(USERS)} users",
     )
     return "🧾 Sent"
@@ -5849,11 +6377,27 @@ async def _ap_live(q, ctx, a):
     await _ap_edit(
         q, "🟢 <b>LIVE SESSIONS</b>\n\n" + "\n".join(lines),
         InlineKeyboardMarkup([
+            [ib("hand_raise", "Hand Raise All", "ap:liveraise", style="success")],
             [ib("leave_live", "Leave All Live", "ap:liveleave", style="danger")],
             [ib("refresh", "Refresh", "ap:live", style="success")],
             _back_row(),
         ]),
     )
+
+
+async def _ap_live_raise(q, ctx, a):
+    accs = load_accounts()
+    ok = fail = 0
+    for cid in list(live_sessions):
+        _, s, f = await _do_hand_raise(cid, accs)
+        ok += s
+        fail += f
+    log_event(f"✋ all live hands raised by {q.from_user.id} (ok={ok}, fail={fail})")
+    await _ap_edit(
+        q, _hand_card(ok, fail),
+        InlineKeyboardMarkup([[ib("back", "Live Sessions", "ap:live", style="primary")], _back_row()]),
+    )
+    return f"✋ Raised {ok}, failed {fail}"
 
 
 async def _ap_live_leave(q, ctx, a):
@@ -5899,13 +6443,13 @@ async def _ap_backup(q, ctx, a):
         return "⛔ Owner only"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for path in (ACCOUNTS_FILE, ADMIN_FILE, USERS_FILE, KEYS_FILE, SETTINGS_FILE, ACTIVITY_FILE):
+        for path in (ACCOUNTS_FILE, ADMIN_FILE, USERS_FILE, KEYS_FILE, SETTINGS_FILE, ACTIVITY_FILE, EMOJI_FILE):
             if os.path.exists(path):
                 z.write(path, os.path.basename(path))
     buf.seek(0)
     await q.message.reply_document(
         document=buf,
-        filename=f"fs-vc-joiner-backup-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.zip",
+        filename=f"tms-vc-joiner-backup-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.zip",
         caption="💾 Full backup (accounts, users, keys, settings).\n⚠️ Contains session strings — keep it private.",
     )
     return "💾 Backup sent"
@@ -5950,10 +6494,10 @@ AP_ROUTES = {
     "srv": _ap_server, "free": _ap_free_memory, "clri": _ap_clear_incidents,
     "dl": _ap_default_limit, "dls": _ap_default_limit_set, "dlc": _ap_default_limit_custom,
     "bc": _ap_bc, "bca": _ap_bc_aud, "bcgo": _ap_bc_go, "bcx": _ap_bc_cancel,
-    "stats": _ap_stats, "act": _ap_activity, "live": _ap_live, "liveleave": _ap_live_leave,
+    "stats": _ap_stats, "act": _ap_activity, "live": _ap_live, "liveraise": _ap_live_raise, "liveleave": _ap_live_leave,
     "admins": _ap_admins, "addadm": _ap_add_admin, "backup": _ap_backup, "clean": _ap_cleanup,
     "em": _ap_em, "eml": _ap_em_list, "emp": _ap_em_pick, "emc": _ap_em_clear, "emn": _ap_em_next,
-    "emt": _ap_em_toggle, "emr": _ap_em_reset, "emry": _ap_em_reset_yes,
+    "emt": _ap_em_toggle, "emr": _ap_em_reset, "emry": _ap_em_reset_yes, "empk": _ap_em_pack,
 }
 
 
@@ -6003,11 +6547,17 @@ def _nav_kb(*rows) -> InlineKeyboardMarkup:
 
 async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     aw = ctx.user_data.get("await")
-    if not aw:
-        return
     msg = update.effective_message
     user = update.effective_user
     if not msg or not user:
+        return
+    if not aw:
+        raw_txt = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+        if is_owner_uid(user.id) and not raw_txt.startswith("/") and not (raw_txt and is_menu_button(raw_txt)):
+            if _extract_pack_name(raw_txt) or _extract_custom_emoji_pairs(msg):
+                handled = await _handle_emoji_pack_message(msg, ctx, user.id, explicit=False)
+                if handled:
+                    raise ApplicationHandlerStop
         return
     if msg.text and is_menu_button(msg.text):
         ctx.user_data.pop("await", None)
@@ -6141,6 +6691,9 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         elif kind == "emoji":
             await em_handle_input(msg, ctx, aw, user.id)
+
+        elif kind == "emoji_pack":
+            await _handle_emoji_pack_message(msg, ctx, user.id, explicit=True)
 
         elif kind == "knote":
             kg = _kg(ctx)
@@ -6293,6 +6846,7 @@ async def main():
     app.add_handler(CommandHandler("raise",   cmd_raise))
     app.add_handler(CommandHandler("leave",   cmd_leave))
     app.add_handler(CommandHandler("emojiid", cmd_emojiid))
+    app.add_handler(CommandHandler("emojipack", cmd_emojipack))
     app.add_handler(CommandHandler("panel",   cmd_panel))
     app.add_handler(CommandHandler("genkey",  cmd_genkey))
     app.add_handler(CommandHandler("approve", cmd_approve))
