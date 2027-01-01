@@ -120,11 +120,11 @@ def _parse_ids(raw: str) -> list:
 # ╔═══════════════════════════════════════════════════════════════════════╗
 # ║  👇 এখানে সরাসরি আপনার তথ্য বসান (এখন আর Variables/ENV লাগবে না)        ║
 # ╚═══════════════════════════════════════════════════════════════════════╝
-BOT_TOKEN_VALUE   = ""                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
-OWNER_ID_VALUE    = "6753121703,7098499948"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
-API_ID_VALUE      = 34999046                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
-API_HASH_VALUE    = "25537eb063a111f1cddf15831f041bd5"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
-DEV_CONTACT_VALUE = "@TG_MOSTAKIM_TR"    # Support বাটনে দেখাবে
+BOT_TOKEN_VALUE   = "9239491313:AAHM9viJ_6GI0beHuaPQ_DoUcDZylLbr5-s"                 # BotFather থেকে পাওয়া টোকেন, যেমন "123456:ABC-DEF..."
+OWNER_ID_VALUE    = "6957867422"                 # আপনার Telegram ID, যেমন "123456789"  (একাধিক: "123456789,987654321")
+API_ID_VALUE      = 37185438                  # my.telegram.org থেকে API ID (শুধু সংখ্যা), যেমন 1234567
+API_HASH_VALUE    = "76c5b58c6d2c72109d8d2e8bb39c4d7f"                 # my.telegram.org থেকে API HASH, যেমন "0123456789abcdef0123456789abcdef"
+DEV_CONTACT_VALUE = "@Talhasaif7"    # Support বাটনে দেখাবে
 # ─────────────────────────────────────────────────────────────────────────
 # উপরের ঘর ফাঁকা থাকলে আগের মতো ENV Variable থেকে পড়বে (fallback)।
 
